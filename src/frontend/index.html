@@ -1,0 +1,108 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Serverless Checklist Tracker — No Pipeline, No Problem</title>
+  <style>
+    body { font-family: system-ui, -apple-system, sans-serif; max-width: 640px; margin: 2rem auto; padding: 0 1rem; }
+    h1 { font-size: 1.4rem; }
+    form { display: flex; gap: 0.5rem; margin-bottom: 1rem; }
+    input[type="text"] { flex: 1; padding: 0.5rem; font-size: 1rem; }
+    button { padding: 0.5rem 1rem; font-size: 1rem; cursor: pointer; }
+    #error { color: #b00020; min-height: 1.2em; }
+    ul { list-style: none; padding: 0; }
+    li { display: flex; gap: 0.5rem; align-items: center; padding: 0.5rem 0; border-bottom: 1px solid #ddd; }
+    li.done span.title { text-decoration: line-through; color: #666; }
+    li .title { flex: 1; }
+    li time { color: #666; font-size: 0.85rem; }
+  </style>
+</head>
+<body>
+  <h1>Serverless Checklist Tracker</h1>
+  <p>No servers. No pipeline. One API, one table.</p>
+
+  <form id="add-form">
+    <input id="title" type="text" maxlength="199" placeholder="e.g. Give this Lambda a least-privilege IAM role" required>
+    <button type="submit">Save</button>
+  </form>
+  <p id="error" role="alert"></p>
+
+  <ul id="items"></ul>
+
+  <script>
+    // Live API Gateway endpoint (verified 30 Nov 2026).
+    var API_BASE = 'https://lm1jbisu36.execute-api.us-east-1.amazonaws.com/items';
+
+    var listEl = document.getElementById('items');
+    var errorEl = document.getElementById('error');
+
+    function showError(msg) { errorEl.textContent = msg || ''; }
+
+    function render(items) {
+      listEl.innerHTML = '';
+      items.forEach(function (item) {
+        var li = document.createElement('li');
+        if (item.done) li.className = 'done';
+
+        var title = document.createElement('span');
+        title.className = 'title';
+        title.textContent = item.title;
+
+        var time = document.createElement('time');
+        time.textContent = new Date(item.created_at * 1000).toLocaleString();
+
+        var btn = document.createElement('button');
+        btn.textContent = item.done ? 'Done ✓' : 'Mark done';
+        btn.disabled = item.done;
+        btn.addEventListener('click', function () { markDone(item.id); });
+
+        li.appendChild(title);
+        li.appendChild(time);
+        li.appendChild(btn);
+        listEl.appendChild(li);
+      });
+    }
+
+    function loadItems() {
+      return fetch(API_BASE)
+        .then(function (res) { return res.json(); })
+        .then(function (data) { render(data.items || []); })
+        .catch(function () { showError('Could not load items.'); });
+    }
+
+    function markDone(id) {
+      showError('');
+      fetch(API_BASE + '/' + encodeURIComponent(id), {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ done: true })
+      })
+        .then(function (res) {
+          if (!res.ok) throw new Error('Update failed');
+          return loadItems();
+        })
+        .catch(function () { showError('Could not mark item done.'); });
+    }
+
+    document.getElementById('add-form').addEventListener('submit', function (ev) {
+      ev.preventDefault();
+      showError('');
+      var title = document.getElementById('title').value;
+      fetch(API_BASE, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ title: title })
+      })
+        .then(function (res) {
+          if (!res.ok) return res.json().then(function (data) { throw new Error(data.error || 'Save failed'); });
+          document.getElementById('title').value = '';
+          return loadItems();
+        })
+        .catch(function (err) { showError(err.message); });
+    });
+
+    loadItems();
+  </script>
+</body>
+</html>
