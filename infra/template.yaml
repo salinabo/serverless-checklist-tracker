@@ -1,0 +1,424 @@
+# Serverless Checklist Tracker — AWS SAM template
+# Reconstructs the deployed stack (verified live 16 Nov + 30 Nov 2026):
+#   S3 static website + API Gateway REST API + 3 Lambdas + DynamoDB + CloudWatch.
+# P0 fix (30 Nov 2026): a Cognito User Pool authorizer guards all three
+# routes, and the table has a ChecklistIndex GSI so lists are scoped Queries,
+# not full-table Scans. CODE-LEVEL ONLY — the live API has NOT been
+# redeployed with this template; see README.md deployment status.
+# Deploy: sam build && sam deploy --guided
+# No secrets anywhere in this template. All permissions are least-privilege
+# inline policies scoped to the single ChecklistItems table (and its GSI).
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: >
+  Serverless Checklist Tracker — No Pipeline, No Problem.
+  Reconstruction of the deployed app; see README.md honesty note.
+
+Parameters:
+  StageName:
+    Type: String
+    Default: prod
+    Description: API Gateway stage name.
+
+Globals:
+  Function:
+    Runtime: nodejs20.x
+    Timeout: 10
+    MemorySize: 128
+    Tracing: Active
+    Environment:
+      Variables:
+        TABLE_NAME: !Ref ChecklistItemsTable
+
+Resources:
+  # ---------------------------------------------------------------- DynamoDB
+  # P0 fix: the partition key stays itemId (see DESIGN-NOTE.md for why the
+  # table was NOT re-keyed). Checklist scoping comes from a GSI on
+  # checklistId, so listItems Queries one checklist instead of scanning the
+  # whole table, and the GSI can be added to the LIVE table in place — no
+  # table replacement, no data move. Items also carry ownerId (the creator's
+  # Cognito sub); legacy rows have neither attribute until migrated
+  # (see MIGRATION.md).
+  ChecklistItemsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: ChecklistItems
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: itemId
+          AttributeType: S
+        - AttributeName: checklistId
+          AttributeType: S
+      KeySchema:
+        - AttributeName: itemId
+          KeyType: HASH
+      GlobalSecondaryIndexes:
+        - IndexName: ChecklistIndex
+          KeySchema:
+            - AttributeName: checklistId
+              KeyType: HASH
+          Projection:
+            ProjectionType: ALL
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
+
+  # ------------------------------------------------------------- Cognito
+  # P0 fix: authentication for all three routes. Self sign-up is open
+  # (anyone can create an account), because authentication is NOT the
+  # authorisation boundary here — per-checklist membership, enforced by
+  # ownerId + conditional writes in the Lambdas, is. A signed-in user still
+  # cannot read or modify another user's checklist (403).
+  ChecklistUserPool:
+    Type: AWS::Cognito::UserPool
+    Properties:
+      UserPoolName: checklist-tracker-users
+      AutoVerifiedAttributes:
+        - email
+      UsernameAttributes:
+        - email
+      Policies:
+        PasswordPolicy:
+          MinimumLength: 8
+          RequireUppercase: true
+          RequireLowercase: true
+          RequireNumbers: true
+          RequireSymbols: false
+      Schema:
+        - Name: email
+          AttributeDataType: String
+          Required: true
+          Mutable: true
+      AdminCreateUserConfig:
+        AllowAdminCreateUserOnly: false
+
+  # Public client for the static frontend (no client secret — a browser
+  # cannot keep one). The frontend must send the ID token as an
+  # `Authorization: Bearer <token>` header; that work is NOT done yet
+  # (see README.md).
+  ChecklistUserPoolClient:
+    Type: AWS::Cognito::UserPoolClient
+    Properties:
+      ClientName: checklist-tracker-web
+      UserPoolId: !Ref ChecklistUserPool
+      GenerateSecret: false
+      ExplicitAuthFlows:
+        - ALLOW_USER_SRP_AUTH
+        - ALLOW_USER_PASSWORD_AUTH
+        - ALLOW_REFRESH_TOKEN_AUTH
+      PreventUserExistenceErrors: ENABLED
+      SupportedIdentityProviders:
+        - COGNITO
+
+  # ------------------------------------------------------------- API Gateway
+  ChecklistApi:
+    Type: AWS::Serverless::Api
+    Properties:
+      StageName: !Ref StageName
+      # Throttling: one client cannot flood the functions.
+      MethodSettings:
+        - HttpMethod: '*'
+          ResourcePath: '/*'
+          ThrottlingRateLimit: 100
+          ThrottlingBurstLimit: 50
+      DefinitionBody:
+        openapi: '3.0.1'
+        info:
+          title: Serverless Checklist Tracker
+          version: '1.0.0'
+        paths:
+          /items:
+            post:
+              # P0 fix: Cognito authorizer. The authorizer is declared once
+              # in components.securitySchemes below and required on every
+              # operation here; the SAM Api events on the functions carry no
+              # separate Auth block, so this definition is the single source
+              # of truth for auth (avoids a SAM/DefinitionBody merge
+              # conflict). Unauthenticated requests are rejected by the
+              # gateway with 401 {"message": "Unauthorized"} before Lambda
+              # runs; the handlers re-check the claims (defence in depth).
+              security:
+                - CognitoAuthorizer: []
+              x-amazon-apigateway-request-validator: ValidateBody
+              requestBody:
+                required: true
+                content:
+                  application/json:
+                    schema:
+                      $ref: '#/components/schemas/ItemInput'
+              responses:
+                '201':
+                  description: Item created
+                '400':
+                  description: Invalid title
+                '401':
+                  description: Missing or invalid Authorization token
+                '403':
+                  description: Checklist belongs to another user
+              x-amazon-apigateway-integration:
+                type: aws_proxy
+                httpMethod: POST
+                uri: !Sub arn:${AWS::Partition}:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${SaveItemFunction.Arn}/invocations
+            get:
+              security:
+                - CognitoAuthorizer: []
+              parameters:
+                - name: checklistId
+                  in: query
+                  required: false
+                  description: Checklist to list; defaults to the caller's personal checklist (their Cognito sub).
+                  schema:
+                    type: string
+              responses:
+                '200':
+                  description: Items, newest first
+                '401':
+                  description: Missing or invalid Authorization token
+                '403':
+                  description: Checklist belongs to another user
+              x-amazon-apigateway-integration:
+                type: aws_proxy
+                httpMethod: POST
+                uri: !Sub arn:${AWS::Partition}:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${ListItemsFunction.Arn}/invocations
+          /items/{id}:
+            put:
+              security:
+                - CognitoAuthorizer: []
+              parameters:
+                - name: id
+                  in: path
+                  required: true
+                  schema:
+                    type: string
+                - name: checklistId
+                  in: query
+                  required: false
+                  description: Optional checklist scope; when supplied it must match the item's checklist.
+                  schema:
+                    type: string
+              requestBody:
+                required: true
+                content:
+                  application/json:
+                    schema:
+                      type: object
+                      required: [done]
+                      properties:
+                        done:
+                          type: boolean
+                        checklistId:
+                          type: string
+                          description: Optional checklist scope, same as the query parameter.
+              responses:
+                '200':
+                  description: Item updated
+                '401':
+                  description: Missing or invalid Authorization token
+                '403':
+                  description: Item belongs to another user or checklist
+                '404':
+                  description: Item not found
+              x-amazon-apigateway-integration:
+                type: aws_proxy
+                httpMethod: POST
+                uri: !Sub arn:${AWS::Partition}:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${MarkDoneFunction.Arn}/invocations
+        components:
+          securitySchemes:
+            CognitoAuthorizer:
+              type: apiKey
+              name: Authorization
+              in: header
+              x-amazon-apigateway-authtype: cognito_user_pools
+              x-amazon-apigateway-authorizer:
+                type: cognito_user_pools
+                providerARNs:
+                  - !GetAtt ChecklistUserPool.Arn
+                identitySource: method.request.header.Authorization
+          schemas:
+            ItemInput:
+              type: object
+              required: [title]
+              properties:
+                title:
+                  type: string
+                  minLength: 1
+                  maxLength: 199
+                checklistId:
+                  type: string
+                  maxLength: 128
+                  description: Optional checklist to add to; defaults to the caller's personal checklist.
+        x-amazon-apigateway-request-validators:
+          ValidateBody:
+            validateRequestBody: true
+            validateRequestParameters: false
+        x-amazon-apigateway-gateway-responses:
+          DEFAULT_4XX:
+            responseParameters:
+              gatewayresponse.header.Access-Control-Allow-Origin: "'*'"
+          DEFAULT_5XX:
+            responseParameters:
+              gatewayresponse.header.Access-Control-Allow-Origin: "'*'"
+
+  # ------------------------------------------------------------------ Lambda
+  # saveItem: PutItem ONLY on this one table, plus Query on the
+  # ChecklistIndex GSI (the membership pre-check on POST). No read of items,
+  # no delete, no scan.
+  SaveItemFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: src/
+      Handler: handlers/saveItem.handler
+      Description: POST /items — validate and save one checklist item.
+      Policies:
+        - PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: dynamodb:PutItem
+                Resource: !GetAtt ChecklistItemsTable.Arn
+              - Effect: Allow
+                Action: dynamodb:Query
+                Resource: !Sub '${ChecklistItemsTable.Arn}/index/ChecklistIndex'
+      Events:
+        PostItems:
+          Type: Api
+          Properties:
+            RestApiId: !Ref ChecklistApi
+            Path: /items
+            Method: POST
+
+  # listItems: Query ONLY, on the ChecklistIndex GSI. No Scan, no write,
+  # no delete. (The full-table Scan is gone with the P0 fix.)
+  ListItemsFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: src/
+      Handler: handlers/listItems.handler
+      Description: GET /items — list one checklist's items, newest first.
+      Policies:
+        - PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: dynamodb:Query
+                Resource: !Sub '${ChecklistItemsTable.Arn}/index/ChecklistIndex'
+      Events:
+        GetItems:
+          Type: Api
+          Properties:
+            RestApiId: !Ref ChecklistApi
+            Path: /items
+            Method: GET
+
+  # markDone: GetItem + UpdateItem ONLY, on this one table. No delete.
+  # GetItem is now only the post-failure classifier (404 vs 403); the
+  # authorisation decision is the conditional UpdateItem itself.
+  MarkDoneFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: src/
+      Handler: handlers/markDone.handler
+      Description: PUT /items/{id} — toggle an item done.
+      Policies:
+        - PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - dynamodb:GetItem
+                  - dynamodb:UpdateItem
+                Resource: !GetAtt ChecklistItemsTable.Arn
+      Events:
+        PutItemDone:
+          Type: Api
+          Properties:
+            RestApiId: !Ref ChecklistApi
+            Path: /items/{id}
+            Method: PUT
+
+  # ------------------------------------------------------------------------ S3
+  FrontendBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      WebsiteConfiguration:
+        IndexDocument: index.html
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: false
+        BlockPublicPolicy: false
+        IgnorePublicAcls: false
+        RestrictPublicBuckets: false
+
+  FrontendBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref FrontendBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: '*'
+            Action: s3:GetObject
+            Resource: !Sub '${FrontendBucket.Arn}/*'
+
+  # --------------------------------------------------------------- CloudWatch
+  # Structured JSON logs with correlation IDs come from the handlers.
+  # Log groups with a 30-day retention so denied actions stay visible.
+  SaveItemLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/aws/lambda/${SaveItemFunction}'
+      RetentionInDays: 30
+
+  ListItemsLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/aws/lambda/${ListItemsFunction}'
+      RetentionInDays: 30
+
+  MarkDoneLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/aws/lambda/${MarkDoneFunction}'
+      RetentionInDays: 30
+
+  # Alarm: fires when a Lambda logs a denied action (e.g. PutItem removed
+  # from the saveItem role). Metric filter matches the structured log field.
+  DeniedActionsMetricFilter:
+    Type: AWS::Logs::MetricFilter
+    Properties:
+      LogGroupName: !Sub '/aws/lambda/${SaveItemFunction}'
+      FilterPattern: '{ $.reason = "PutItem failed" || $.error = "AccessDenied*" }'
+      MetricTransformations:
+        - MetricNamespace: ChecklistTracker
+          MetricName: DeniedActions
+          MetricValue: '1'
+          DefaultValue: 0
+
+  DeniedActionsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: checklist-tracker-denied-actions
+      AlarmDescription: Fires when a checklist Lambda logs a denied action.
+      Namespace: ChecklistTracker
+      MetricName: DeniedActions
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+
+Outputs:
+  ApiUrl:
+    Description: API Gateway base URL for /items
+    Value: !Sub 'https://${ChecklistApi}.execute-api.${AWS::Region}.amazonaws.com/${StageName}/items'
+  WebsiteUrl:
+    Description: S3 static website URL
+    Value: !GetAtt FrontendBucket.WebsiteURL
+  TableName:
+    Description: DynamoDB table
+    Value: !Ref ChecklistItemsTable
+  UserPoolId:
+    Description: Cognito User Pool id (P0 fix — authorizer for all routes)
+    Value: !Ref ChecklistUserPool
+  UserPoolClientId:
+    Description: Cognito User Pool Client id for the static frontend
+    Value: !Ref ChecklistUserPoolClient
