@@ -1,0 +1,21 @@
+# Dependencies
+node_modules/
+
+# SAM / AWS local artefacts
+.aws-sam/
+samconfig.toml
+*.zip
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp
+*~
+
+# Logs / local env (never commit credentials)
+*.log
+.env
+.env.*
+!.env.example
